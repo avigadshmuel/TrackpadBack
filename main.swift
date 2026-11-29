@@ -114,6 +114,8 @@ var deviceSizesMM: [Int: (width: Float, height: Float)] = [:]
 // Palms resting while typing land far apart; real two-finger taps are close together.
 // Change it without a rebuild: defaults write local.trackpadback maxTwoFingerSpreadMM -float 40
 let maxTwoFingerSpreadMM = Float(UserDefaults.standard.object(forKey: "maxTwoFingerSpreadMM") as? Double ?? 35)
+// Two real fingertips can't be this close; it's one finger or a palm read as two contacts.
+let minTwoFingerSpreadMM = Float(UserDefaults.standard.object(forKey: "minTwoFingerSpreadMM") as? Double ?? 10)
 
 func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
     var value: CFTypeRef?
@@ -316,7 +318,7 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
             && timestamp - touchStart < (maxFingers == 2 ? maxTwoFingerTapSeconds : maxTapSeconds)
         if isTap && maxFingers == 2 {
             let spread = Int(maxSpreadMM.rounded())
-            if maxSpreadMM > maxTwoFingerSpreadMM {
+            if maxSpreadMM > maxTwoFingerSpreadMM || maxSpreadMM < minTwoFingerSpreadMM {
                 isTap = false
                 DispatchQueue.main.async { note("ignored two-finger tap: fingers \(spread) mm apart") }
             } else {

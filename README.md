@@ -35,6 +35,7 @@ Change these with `defaults write`, then quit and reopen the app. No rebuild nee
 | `doubleTapSeconds` | `0.2` | How long a tap waits for a second tap. `0` turns double tap off. |
 | `switcherSeconds` | `0.6` | How long after the last four-finger tap `⌘` is released. |
 | `maxTwoFingerSpreadMM` | `35` | Two-finger taps with the fingers farther apart than this are ignored. This filters out palms while typing. |
+| `minTwoFingerSpreadMM` | `10` | Two-finger taps with the fingers closer than this are ignored. Real fingertips can't be that close, so it's one finger or a palm read as two. |
 | `useMouseButtons` | `true` | `false` sends `⌘[` and `⌘]` for Back and Forward instead. |
 
 ```bash
@@ -44,7 +45,7 @@ defaults write local.trackpadback doubleTapSeconds -float 0.1
 ## How it works
 
 - It reads raw touches through `MultitouchSupport.framework`, the private framework macOS uses for trackpads.
-- A tap counts only if the fingers barely move and lift quickly. Two-finger taps must be quicker still, and they're ignored right after a scroll or when the fingers are far apart.
+- A tap counts only if the fingers barely move and lift quickly. Two-finger taps must be quicker still, and they're ignored right after a scroll or when the fingers are too far apart or too close.
 - A touch that includes a physical click, such as a two-finger right-click, is ignored.
 - When a trackpad connects or reconnects (Bluetooth, or a charging cable), the app picks it up.
 
