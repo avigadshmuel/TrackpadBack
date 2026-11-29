@@ -1,0 +1,431 @@
+// TrackpadBack: two- and three-finger taps send shortcuts.
+// A double tap, or a tap with Shift held, sends the second shortcut.
+// Four-finger taps step through the Cmd+Tab app switcher.
+import Cocoa
+import ApplicationServices
+import IOKit
+
+// The system log hides NSLog text as <private>, so keep our own log file.
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TrackpadBack.log")
+let logFile: FileHandle? = {
+    // Start fresh once it passes 1 MB.
+    if let size = try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 1_000_000 {
+        try? FileManager.default.removeItem(at: logURL)
+    }
+    if !FileManager.default.fileExists(atPath: logURL.path) {
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+    }
+    let handle = try? FileHandle(forWritingTo: logURL)
+    handle?.seekToEndOfFile()
+    return handle
+}()
+let logTimeFormat: DateFormatter = {
+    let format = DateFormatter()
+    format.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    return format
+}()
+
+func note(_ message: String) {
+    let line = "\(logTimeFormat.string(from: Date())) \(message)\n"
+    logFile?.write(line.data(using: .utf8)!)
+}
+
+struct Shortcut {
+    let name: String
+    let key: CGKeyCode
+    let flags: CGEventFlags
+    // Zero-based mouse button sent instead of the key, when mouse buttons are on.
+    var mouseButton: Int64? = nil
+    // Menu item to press instead of the key: its shortcut letter and AX modifier mask.
+    var menuChar: String? = nil
+    var menuModifiers: Int = 0
+}
+
+// Send Back/Forward as mouse buttons 4/5 instead of Cmd+[ / Cmd+].
+// Switch back without a rebuild: defaults write local.trackpadback useMouseButtons -bool false
+let useMouseButtons = UserDefaults.standard.object(forKey: "useMouseButtons") as? Bool ?? true
+
+let tapActions: [Int: (single: Shortcut, double: Shortcut)] = [
+    2: (Shortcut(name: "Back", key: 0x21, flags: .maskCommand, mouseButton: 3),      // Cmd+[
+        Shortcut(name: "Forward", key: 0x1E, flags: .maskCommand, mouseButton: 4)),  // Cmd+]
+    3: (Shortcut(name: "Close", key: 0x0D, flags: .maskCommand,                      // Cmd+W
+                 menuChar: "W"),
+        Shortcut(name: "Reopen", key: 0x11, flags: [.maskCommand, .maskShift],       // Cmd+Shift+T
+                 menuChar: "T", menuModifiers: 1)), // 1 = Shift (kAXMenuItemModifierShift)
+]
+
+// Tap tuning.
+let maxTapSeconds = 0.30
+// Two fingers resting to stop a scroll look like a tap, so two-finger taps must be quicker.
+let maxTwoFingerTapSeconds = 0.15
+let ignoreTwoFingerTapsAfterScrollSeconds = 0.5
+let maxTapMove: Float = 0.03 // fraction of trackpad width/height
+
+// MultitouchSupport is a private framework, so load it at runtime.
+typealias MTDeviceRef = UnsafeMutableRawPointer
+typealias MTFrameCallback = @convention(c) (MTDeviceRef?, UnsafeMutableRawPointer?, Int32, Double, Int32) -> Int32
+
+struct MTPoint { var x: Float; var y: Float }
+struct MTVector { var position: MTPoint; var velocity: MTPoint }
+struct MTTouch {
+    var frame: Int32
+    var timestamp: Double
+    var identifier: Int32
+    var state: Int32
+    var fingerID: Int32
+    var handID: Int32
+    var normalized: MTVector
+    var size: Float
+    var zero1: Int32
+    var angle: Float
+    var majorAxis: Float
+    var minorAxis: Float
+    var mm: MTVector
+    var zero2: (Int32, Int32)
+    var density: Float
+}
+
+let mt = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW)
+func sym<T>(_ name: String) -> T {
+    guard let p = dlsym(mt, name) else { fatalError("missing \(name)") }
+    return unsafeBitCast(p, to: T.self)
+}
+let MTDeviceCreateList: @convention(c) () -> Unmanaged<CFArray> = sym("MTDeviceCreateList")
+let MTRegisterContactFrameCallback: @convention(c) (MTDeviceRef, MTFrameCallback) -> Void = sym("MTRegisterContactFrameCallback")
+let MTUnregisterContactFrameCallback: @convention(c) (MTDeviceRef, MTFrameCallback) -> Void = sym("MTUnregisterContactFrameCallback")
+let MTDeviceStart: @convention(c) (MTDeviceRef, Int32) -> Void = sym("MTDeviceStart")
+let MTDeviceStop: @convention(c) (MTDeviceRef) -> Void = sym("MTDeviceStop")
+// Width and height in hundredths of a millimeter.
+let MTDeviceGetSensorSurfaceDimensions: @convention(c) (MTDeviceRef, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32 = sym("MTDeviceGetSensorSurfaceDimensions")
+
+precondition(MemoryLayout<MTTouch>.stride == 96, "MTTouch layout changed")
+
+// Tap state for the current touch, from first finger down to last finger up.
+let lock = NSLock()
+var touchStart = 0.0
+var maxFingers = 0
+var moved = false
+var startPositions: [Int32: MTPoint] = [:]
+// Widest gap seen between two fingers in this touch, in mm.
+var maxSpreadMM: Float = 0
+// Trackpad size in mm, keyed by device address.
+var deviceSizesMM: [Int: (width: Float, height: Float)] = [:]
+
+// Palms resting while typing land far apart; real two-finger taps are close together.
+// Change it without a rebuild: defaults write local.trackpadback maxTwoFingerSpreadMM -float 40
+let maxTwoFingerSpreadMM = Float(UserDefaults.standard.object(forKey: "maxTwoFingerSpreadMM") as? Double ?? 35)
+
+func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
+}
+
+func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+    axValue(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+}
+
+// Presses the frontmost app's menu item that has this shortcut; false if the app has none.
+func pressMenuItem(for shortcut: Shortcut) -> Bool {
+    guard let char = shortcut.menuChar, let app = NSWorkspace.shared.frontmostApplication else { return false }
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(appElement, 0.5)
+    guard let menuBar = axValue(appElement, kAXMenuBarAttribute) else { return false }
+
+    // Only top-level menu items: skips huge submenus like Bookmarks and History.
+    var found: AXUIElement?
+    for barItem in axChildren(menuBar as! AXUIElement) {
+        for menu in axChildren(barItem) {
+            for item in axChildren(menu) {
+                guard (axValue(item, kAXMenuItemCmdCharAttribute) as? String)?.uppercased() == char,
+                      axValue(item, kAXMenuItemCmdModifiersAttribute) as? Int == shortcut.menuModifiers
+                else { continue }
+                if axValue(item, kAXEnabledAttribute) as? Bool == true {
+                    AXUIElementPerformAction(item, kAXPressAction as CFString)
+                    return true
+                }
+                found = item
+            }
+        }
+    }
+    // A disabled match (say, nothing to reopen) means the key would do nothing either.
+    return found != nil
+}
+
+// Four-finger taps step through the app switcher: Cmd stays down between taps
+// and is released once no tap comes for this long.
+// Change it without a rebuild: defaults write local.trackpadback switcherSeconds -float 0.8
+let switcherFingers = 4
+let switcherSeconds = UserDefaults.standard.object(forKey: "switcherSeconds") as? Double ?? 0.6
+var switcherRelease: DispatchWorkItem?
+
+func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool = false) {
+    let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: key, keyDown: down)
+    if modifier { event?.type = .flagsChanged }
+    event?.flags = flags
+    event?.post(tap: .cghidEventTap)
+}
+
+func switcherTap() {
+    if switcherRelease == nil { postKey(0x37, down: true, flags: .maskCommand, modifier: true) }
+    switcherRelease?.cancel()
+    // Shift steps backwards, like Cmd+Shift+Tab.
+    let flags: CGEventFlags = shiftIsDown() ? [.maskCommand, .maskShift] : .maskCommand
+    postKey(0x30, down: true, flags: flags) // Tab
+    postKey(0x30, down: false, flags: flags)
+    note("sent Switch")
+
+    let release = DispatchWorkItem { finishSwitcher() }
+    switcherRelease = release
+    DispatchQueue.main.asyncAfter(deadline: .now() + switcherSeconds, execute: release)
+}
+
+func finishSwitcher() {
+    guard let release = switcherRelease else { return }
+    release.cancel()
+    switcherRelease = nil
+    postKey(0x37, down: false, flags: [], modifier: true)
+}
+
+func send(_ shortcut: Shortcut) {
+    // Any other action picks the app first, so it doesn't run with Cmd held.
+    finishSwitcher()
+    // Without permission, macOS drops the key events silently.
+    let trusted = AXIsProcessTrusted()
+    delegate.statusItem.button?.image = NSImage(
+        systemSymbolName: trusted ? "arrow.uturn.backward" : "exclamationmark.triangle",
+        accessibilityDescription: "Trackpad Back")
+    if !trusted { note("no Accessibility permission") }
+
+    let source = CGEventSource(stateID: .hidSystemState)
+    if useMouseButtons, let button = shortcut.mouseButton {
+        let location = CGEvent(source: nil)?.location ?? .zero
+        for type in [CGEventType.otherMouseDown, .otherMouseUp] {
+            let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location,
+                                mouseButton: CGMouseButton(rawValue: UInt32(button))!)
+            event?.setIntegerValueField(.mouseEventButtonNumber, value: button)
+            event?.post(tap: .cghidEventTap)
+        }
+        note("sent \(shortcut.name) (mouse button \(button + 1))")
+        return
+    }
+    if pressMenuItem(for: shortcut) {
+        note("sent \(shortcut.name) (menu)")
+        return
+    }
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: down)
+        event?.flags = shortcut.flags
+        event?.post(tap: .cghidEventTap)
+    }
+    // Release the modifiers explicitly, or macOS keeps Shift (and Cmd) marked as held.
+    for modifierKey: CGKeyCode in [0x38, 0x37] { // Shift, Cmd
+        let release = CGEvent(keyboardEventSource: source, virtualKey: modifierKey, keyDown: false)
+        release?.type = .flagsChanged
+        release?.flags = []
+        release?.post(tap: .cghidEventTap)
+    }
+    note("sent \(shortcut.name)")
+}
+
+// A single tap waits this long for the next touch before it fires; 0 turns double tap off.
+// Change it without a rebuild: defaults write local.trackpadback doubleTapSeconds -float 0.15
+let doubleTapSeconds = UserDefaults.standard.object(forKey: "doubleTapSeconds") as? Double ?? 0.2
+// Finger count of a single tap waiting for a possible second tap.
+var pendingTap: (fingers: Int, work: DispatchWorkItem)?
+// A touch began while a tap was pending; that touch decides single or double.
+var heldTap: Int?
+
+// Read the physical Shift keys: the Shift flag on our own Cmd+Shift+T sticks in the system flag state.
+func shiftIsDown() -> Bool {
+    CGEventSource.keyState(.hidSystemState, key: 0x38) || CGEventSource.keyState(.hidSystemState, key: 0x3C)
+}
+
+// These run on the main queue.
+// A two-finger click is a right-click, not a tap.
+var clickedDuringTouch = false
+var lastScrollTime = 0.0
+var touchSoonAfterScroll = false
+
+func onTouchBegan() {
+    clickedDuringTouch = false
+    touchSoonAfterScroll = ProcessInfo.processInfo.systemUptime - lastScrollTime < ignoreTwoFingerTapsAfterScrollSeconds
+    if let pending = pendingTap {
+        pending.work.cancel()
+        pendingTap = nil
+        heldTap = pending.fingers
+    }
+}
+
+func onTouchEnded(tapFingers: Int?) {
+    let held = heldTap
+    heldTap = nil
+    if tapFingers == switcherFingers && !clickedDuringTouch {
+        if let held { send(tapActions[held]!.single) }
+        switcherTap()
+        return
+    }
+    guard let fingers = tapFingers, !clickedDuringTouch, !(fingers == 2 && touchSoonAfterScroll),
+          let action = tapActions[fingers] else {
+        if let held { send(tapActions[held]!.single) }
+        return
+    }
+    if let held, held != fingers { send(tapActions[held]!.single) }
+
+    let shift = shiftIsDown()
+    if shift { note("Shift is down") }
+    if held == fingers || shift {
+        send(action.double)
+    } else if doubleTapSeconds <= 0 {
+        send(action.single)
+    } else {
+        let work = DispatchWorkItem {
+            pendingTap = nil
+            send(action.single)
+        }
+        pendingTap = (fingers, work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + doubleTapSeconds, execute: work)
+    }
+}
+
+let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
+    lock.lock()
+    defer { lock.unlock() }
+
+    let n = Int(count)
+    if n > 0, let data {
+        if maxFingers == 0 {
+            touchStart = timestamp
+            DispatchQueue.main.async(execute: onTouchBegan)
+        }
+        maxFingers = max(maxFingers, n)
+        let touches = data.bindMemory(to: MTTouch.self, capacity: n)
+        for i in 0..<n {
+            let pos = touches[i].normalized.position
+            if let start = startPositions[touches[i].identifier] {
+                if hypot(pos.x - start.x, pos.y - start.y) > maxTapMove { moved = true }
+            } else {
+                startPositions[touches[i].identifier] = pos
+            }
+        }
+        if n == 2, let device, let size = deviceSizesMM[Int(bitPattern: device)] {
+            let a = touches[0].normalized.position, b = touches[1].normalized.position
+            maxSpreadMM = max(maxSpreadMM, hypot((a.x - b.x) * size.width, (a.y - b.y) * size.height))
+        }
+    } else if maxFingers > 0 {
+        var isTap = (tapActions[maxFingers] != nil || maxFingers == switcherFingers) && !moved
+            && timestamp - touchStart < (maxFingers == 2 ? maxTwoFingerTapSeconds : maxTapSeconds)
+        if isTap && maxFingers == 2 {
+            let spread = Int(maxSpreadMM.rounded())
+            if maxSpreadMM > maxTwoFingerSpreadMM {
+                isTap = false
+                DispatchQueue.main.async { note("ignored two-finger tap: fingers \(spread) mm apart") }
+            } else {
+                DispatchQueue.main.async { note("two-finger tap: fingers \(spread) mm apart") }
+            }
+        }
+        let fingers = isTap ? maxFingers : nil
+        DispatchQueue.main.async { onTouchEnded(tapFingers: fingers) }
+        maxFingers = 0
+        moved = false
+        maxSpreadMM = 0
+        startPositions.removeAll()
+    }
+    return 0
+}
+
+func deviceList(_ array: CFArray) -> [MTDeviceRef] {
+    (0..<CFArrayGetCount(array)).map { UnsafeMutableRawPointer(mutating: CFArrayGetValueAtIndex(array, $0)!) }
+}
+
+// Keep the array so the devices stay alive.
+var devices: CFArray?
+
+func startDevices() {
+    if let old = devices {
+        for d in deviceList(old) {
+            MTUnregisterContactFrameCallback(d, onFrame)
+            MTDeviceStop(d)
+        }
+    }
+    let list = MTDeviceCreateList().takeRetainedValue()
+    for d in deviceList(list) {
+        var width: Int32 = 0, height: Int32 = 0
+        _ = MTDeviceGetSensorSurfaceDimensions(d, &width, &height)
+        lock.lock()
+        deviceSizesMM[Int(bitPattern: d)] = (Float(width) / 100, Float(height) / 100)
+        lock.unlock()
+        note("device \(width / 100) x \(height / 100) mm")
+        MTRegisterContactFrameCallback(d, onFrame)
+        MTDeviceStart(d, 0)
+    }
+    devices = list
+    note("listening on \(CFArrayGetCount(list)) device(s)")
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    var statusItem: NSStatusItem!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Posting key events needs Accessibility permission; this shows the prompt once.
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        note("Accessibility permission \(trusted ? "on" : "off")")
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "Trackpad Back")
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Two-finger tap = Back", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Three-finger tap = Close", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Double tap or Shift+tap = Forward / Reopen", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Four-finger taps = Cmd+Tab, once per tap", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+
+        startDevices()
+
+        // Pick up a trackpad that reconnects, or devices reset by sleep.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            startDevices()
+        }
+        watchForNewTrackpads()
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
+            clickedDuringTouch = true
+        }
+        // Zero-delta scroll events come from fingers merely landing, so skip them.
+        NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { event in
+            if event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
+                lastScrollTime = ProcessInfo.processInfo.systemUptime
+            }
+        }
+    }
+}
+
+// A cable swaps the Bluetooth trackpad for a USB one and back, so restart on every new device.
+var notifyPort: IONotificationPortRef?
+var addedIterator: io_iterator_t = 0
+var pendingRestart: DispatchWorkItem?
+
+func drain(_ iterator: io_iterator_t) {
+    while case let service = IOIteratorNext(iterator), service != 0 { IOObjectRelease(service) }
+}
+
+func watchForNewTrackpads() {
+    notifyPort = IONotificationPortCreate(kIOMainPortDefault)
+    IONotificationPortSetDispatchQueue(notifyPort, .main)
+    IOServiceAddMatchingNotification(notifyPort, kIOFirstMatchNotification, IOServiceMatching("AppleMultitouchDevice"), { _, iterator in
+        drain(iterator)
+        // Give the new device a moment to come up, and fold bursts into one restart.
+        pendingRestart?.cancel()
+        let restart = DispatchWorkItem { startDevices() }
+        pendingRestart = restart
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: restart)
+    }, nil, &addedIterator)
+    drain(addedIterator) // arms the notification; these devices are already running
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

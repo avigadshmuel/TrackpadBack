@@ -1,0 +1,56 @@
+# TrackpadBack
+
+A tiny macOS menu bar app that turns trackpad taps into Back, Forward, Close, Reopen and app switching. Free, about 450 lines of Swift, no dependencies.
+
+## Gestures
+
+| Fingers | Tap | Double tap, or Shift+tap |
+|---|---|---|
+| 2 | Back (mouse button 4) | Forward (mouse button 5) |
+| 3 | Close tab (`⌘W`) | Reopen closed tab (`⌘⇧T`) |
+| 4 | `⌘Tab`, one step per tap | Shift+tap steps backwards |
+
+- **Back and Forward** are sent as mouse buttons 4 and 5, the same signal as a mouse's side buttons. Chrome, Firefox and VS Code understand them.
+- **Close and Reopen** press the front app's menu item that has that shortcut, through the Accessibility API. If the app has no such item, they send the keystroke instead.
+- **App switching** holds `⌘` down between taps, so the switcher stays open. It lets go once you stop tapping.
+
+## Build and install
+
+```bash
+./build.sh
+cp -R TrackpadBack.app ~/Applications/
+open ~/Applications/TrackpadBack.app
+```
+
+Then turn on **TrackpadBack** in **System Settings → Privacy & Security → Accessibility**. The app needs that permission to send clicks and keys.
+
+To start it at login, add it in **System Settings → General → Login Items**.
+
+## Settings
+
+Change these with `defaults write`, then quit and reopen the app. No rebuild needed.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `doubleTapSeconds` | `0.2` | How long a tap waits for a second tap. `0` turns double tap off. |
+| `switcherSeconds` | `0.6` | How long after the last four-finger tap `⌘` is released. |
+| `maxTwoFingerSpreadMM` | `35` | Two-finger taps with the fingers farther apart than this are ignored. This filters out palms while typing. |
+| `useMouseButtons` | `true` | `false` sends `⌘[` and `⌘]` for Back and Forward instead. |
+
+```bash
+defaults write local.trackpadback doubleTapSeconds -float 0.1
+```
+
+## How it works
+
+- It reads raw touches through `MultitouchSupport.framework`, the private framework macOS uses for trackpads.
+- A tap counts only if the fingers barely move and lift quickly. Two-finger taps must be quicker still, and they're ignored right after a scroll or when the fingers are far apart.
+- A touch that includes a physical click, such as a two-finger right-click, is ignored.
+- When a trackpad connects or reconnects (Bluetooth, or a charging cable), the app picks it up.
+
+Every action goes to `~/Library/Logs/TrackpadBack.log`.
+
+## Notes
+
+- `build.sh` signs the app ad hoc, pinned to its bundle ID. That way macOS keeps the Accessibility permission across rebuilds.
+- If taps stop working, check the menu bar icon. A ⚠️ means the Accessibility permission is missing.
