@@ -111,6 +111,9 @@ var maxSpreadMM: Float = 0
 // Four-finger scroll: where the fingers were at the last switcher step, in mm.
 var scrollBase: (x: Float, y: Float)?
 var scrolledSwitcher = false
+// With the system four-finger swipe off, four fingers also scroll the page; scrollFilter drops that.
+var fourFingerTouch = false
+var dropMomentum = false
 // Trackpad size in mm, keyed by device address.
 var deviceSizesMM: [Int: (width: Float, height: Float)] = [:]
 
@@ -321,6 +324,7 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
             DispatchQueue.main.async(execute: onTouchBegan)
         }
         maxFingers = max(maxFingers, n)
+        if maxFingers >= switcherFingers { fourFingerTouch = true }
         let touches = data.bindMemory(to: MTTouch.self, capacity: n)
         for i in 0..<n {
             let pos = touches[i].normalized.position
@@ -382,9 +386,39 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
         maxSpreadMM = 0
         scrollBase = nil
         scrolledSwitcher = false
+        if fourFingerTouch { dropMomentum = true }
+        fourFingerTouch = false
         startPositions.removeAll()
     }
     return 0
+}
+
+// Drops scroll events from four-finger touches, including the momentum after the fingers lift.
+var scrollTap: CFMachPort?
+let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if let scrollTap { CGEvent.tapEnable(tap: scrollTap, enable: true) }
+        return Unmanaged.passUnretained(event)
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    // A new scroll gesture (phase 1 = began) ends the momentum from the last four-finger touch.
+    if event.getIntegerValueField(.scrollWheelEventScrollPhase) == 1 { dropMomentum = false }
+    let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0
+    if fourFingerTouch || (momentum && dropMomentum) { return nil }
+    return Unmanaged.passUnretained(event)
+}
+
+func startScrollFilter() {
+    let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                      eventsOfInterest: mask, callback: scrollFilter, userInfo: nil) else {
+        note("could not filter scroll events (Accessibility permission?)")
+        return
+    }
+    scrollTap = tap
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
 }
 
 func deviceList(_ array: CFArray) -> [MTDeviceRef] {
@@ -438,6 +472,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
 
         startDevices()
+        startScrollFilter()
 
         // Pick up a trackpad that reconnects, or devices reset by sleep.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
