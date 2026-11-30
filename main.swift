@@ -1,6 +1,6 @@
 // TrackpadBack: two- and three-finger taps send shortcuts.
 // A double tap, or a tap with Shift held, sends the second shortcut.
-// Four-finger taps step through the Cmd+Tab app switcher.
+// Four-finger taps, or a four-finger vertical scroll, step through the Cmd+Tab app switcher.
 import Cocoa
 import ApplicationServices
 import IOKit
@@ -108,6 +108,9 @@ var moved = false
 var startPositions: [Int32: MTPoint] = [:]
 // Widest gap seen between two fingers in this touch, in mm.
 var maxSpreadMM: Float = 0
+// Four-finger scroll: where the fingers were at the last switcher step, in mm.
+var scrollBase: (x: Float, y: Float)?
+var scrolledSwitcher = false
 // Trackpad size in mm, keyed by device address.
 var deviceSizesMM: [Int: (width: Float, height: Float)] = [:]
 
@@ -159,6 +162,11 @@ func pressMenuItem(for shortcut: Shortcut) -> Bool {
 let switcherFingers = 4
 let switcherSeconds = UserDefaults.standard.object(forKey: "switcherSeconds") as? Double ?? 0.6
 var switcherRelease: DispatchWorkItem?
+var switcherOpen = false
+
+// A four-finger vertical scroll moves one app per this many mm; lifting the fingers picks it.
+// Change it without a rebuild: defaults write local.trackpadback switcherScrollStepMM -float 15
+let switcherScrollStepMM = Float(UserDefaults.standard.object(forKey: "switcherScrollStepMM") as? Double ?? 12)
 
 func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool = false) {
     let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: key, keyDown: down)
@@ -167,13 +175,19 @@ func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool =
     event?.post(tap: .cghidEventTap)
 }
 
-func switcherTap() {
-    if switcherRelease == nil { postKey(0x37, down: true, flags: .maskCommand, modifier: true) }
+// Holds Cmd down and presses Tab; backwards is Cmd+Shift+Tab.
+func switcherStep(backwards: Bool) {
+    if !switcherOpen { postKey(0x37, down: true, flags: .maskCommand, modifier: true) }
+    switcherOpen = true
     switcherRelease?.cancel()
-    // Shift steps backwards, like Cmd+Shift+Tab.
-    let flags: CGEventFlags = shiftIsDown() ? [.maskCommand, .maskShift] : .maskCommand
+    switcherRelease = nil
+    let flags: CGEventFlags = backwards ? [.maskCommand, .maskShift] : .maskCommand
     postKey(0x30, down: true, flags: flags) // Tab
     postKey(0x30, down: false, flags: flags)
+}
+
+func switcherTap() {
+    switcherStep(backwards: shiftIsDown())
     note("sent Switch")
 
     let release = DispatchWorkItem { finishSwitcher() }
@@ -181,9 +195,16 @@ func switcherTap() {
     DispatchQueue.main.asyncAfter(deadline: .now() + switcherSeconds, execute: release)
 }
 
+// Positive steps move forward, negative ones backwards.
+func switcherScroll(_ steps: Int) {
+    for _ in 0..<abs(steps) { switcherStep(backwards: steps < 0) }
+    note("sent Switch scroll \(steps > 0 ? "+" : "")\(steps)")
+}
+
 func finishSwitcher() {
-    guard let release = switcherRelease else { return }
-    release.cancel()
+    guard switcherOpen else { return }
+    switcherOpen = false
+    switcherRelease?.cancel()
     switcherRelease = nil
     postKey(0x37, down: false, flags: [], modifier: true)
 }
@@ -313,6 +334,28 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
             let a = touches[0].normalized.position, b = touches[1].normalized.position
             maxSpreadMM = max(maxSpreadMM, hypot((a.x - b.x) * size.width, (a.y - b.y) * size.height))
         }
+        if n == switcherFingers, let device, let size = deviceSizesMM[Int(bitPattern: device)] {
+            var x: Float = 0, y: Float = 0
+            for i in 0..<n {
+                x += touches[i].normalized.position.x * size.width / Float(n)
+                y += touches[i].normalized.position.y * size.height / Float(n)
+            }
+            if let base = scrollBase {
+                // y grows upwards, so moving the fingers down steps forward.
+                let dy = base.y - y, dx = x - base.x
+                let steps = Int(dy / switcherScrollStepMM)
+                // The first step needs a clearly vertical move, so a sideways Spaces swipe doesn't open it.
+                if steps != 0 && (scrolledSwitcher || abs(dy) > 2 * abs(dx)) {
+                    scrolledSwitcher = true
+                    scrollBase = (x, base.y - Float(steps) * switcherScrollStepMM)
+                    DispatchQueue.main.async { switcherScroll(steps) }
+                }
+            } else {
+                scrollBase = (x, y)
+            }
+        } else {
+            scrollBase = nil
+        }
     } else if maxFingers > 0 {
         var isTap = (tapActions[maxFingers] != nil || maxFingers == switcherFingers) && !moved
             && timestamp - touchStart < (maxFingers == 2 ? maxTwoFingerTapSeconds : maxTapSeconds)
@@ -326,10 +369,19 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
             }
         }
         let fingers = isTap ? maxFingers : nil
-        DispatchQueue.main.async { onTouchEnded(tapFingers: fingers) }
+        if scrolledSwitcher {
+            DispatchQueue.main.async {
+                if let held = heldTap { heldTap = nil; send(tapActions[held]!.single) }
+                finishSwitcher()
+            }
+        } else {
+            DispatchQueue.main.async { onTouchEnded(tapFingers: fingers) }
+        }
         maxFingers = 0
         moved = false
         maxSpreadMM = 0
+        scrollBase = nil
+        scrolledSwitcher = false
         startPositions.removeAll()
     }
     return 0
@@ -380,6 +432,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Three-finger tap = Close", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(withTitle: "Double tap or Shift+tap = Forward / Reopen", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(withTitle: "Four-finger taps = Cmd+Tab, once per tap", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Four-finger vertical scroll = pick an app in Cmd+Tab", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu

@@ -10,6 +10,14 @@ A tiny macOS menu bar app that turns trackpad taps into Back, Forward, Close, Re
 | 3 | Close tab (`⌘W`) | Reopen closed tab (`⌘⇧T`) |
 | 4 | `⌘Tab`, one step per tap | Shift+tap steps backwards |
 
+**Four-finger vertical scroll** opens the `⌘Tab` switcher too. Move the fingers down to go to the next app, up to go back, and lift them to pick the app. Turn off the four-finger Mission Control and App Exposé swipes first (**System Settings → Trackpad → More Gestures**), or they fire at the same time. Moving them to three fingers can leave the four-finger swipe on too; this turns it off:
+
+```bash
+defaults write com.apple.AppleMultitouchTrackpad TrackpadFourFingerVertSwipeGesture -int 0
+defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad TrackpadFourFingerVertSwipeGesture -int 0
+killall Dock
+```
+
 - **Back and Forward** are sent as mouse buttons 4 and 5, the same signal as a mouse's side buttons. Chrome, Firefox and VS Code understand them.
 - **Close and Reopen** press the front app's menu item that has that shortcut, through the Accessibility API. If the app has no such item, they send the keystroke instead.
 - **App switching** holds `⌘` down between taps, so the switcher stays open. It lets go once you stop tapping.
@@ -36,6 +44,7 @@ Change these with `defaults write`, then quit and reopen the app. No rebuild nee
 | `switcherSeconds` | `0.6` | How long after the last four-finger tap `⌘` is released. |
 | `maxTwoFingerSpreadMM` | `35` | Two-finger taps with the fingers farther apart than this are ignored. This filters out palms while typing. |
 | `minTwoFingerSpreadMM` | `10` | Two-finger taps with the fingers closer than this are ignored. Real fingertips can't be that close, so it's one finger or a palm read as two. |
+| `switcherScrollStepMM` | `12` | How far four fingers move to step one app in the switcher. |
 | `useMouseButtons` | `true` | `false` sends `⌘[` and `⌘]` for Back and Forward instead. |
 
 ```bash
