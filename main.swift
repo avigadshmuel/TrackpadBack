@@ -393,11 +393,20 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
     return 0
 }
 
-// Drops scroll events from four-finger touches, including the momentum after the fingers lift.
+// Drops scroll events from four-finger touches, including the momentum after the fingers lift,
+// and keeps Cmd on keys pressed while the switcher is open.
 var scrollTap: CFMachPort?
 let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let scrollTap { CGEvent.tapEnable(tap: scrollTap, enable: true) }
+        return Unmanaged.passUnretained(event)
+    }
+    if type == .keyDown || type == .keyUp {
+        // Keys pressed while our switcher is open (Q, H) must carry Cmd, or the switcher closes.
+        if switcherOpen && !event.flags.contains(.maskCommand) {
+            note("added Cmd to key \(event.getIntegerValueField(.keyboardEventKeycode)) \(type == .keyDown ? "down" : "up")")
+            event.flags.insert(.maskCommand)
+        }
         return Unmanaged.passUnretained(event)
     }
     lock.lock()
@@ -410,7 +419,8 @@ let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
 }
 
 func startScrollFilter() {
-    let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+    let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue | 1 << CGEventType.keyDown.rawValue
+                           | 1 << CGEventType.keyUp.rawValue)
     guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                       eventsOfInterest: mask, callback: scrollFilter, userInfo: nil) else {
         note("could not filter scroll events (Accessibility permission?)")
