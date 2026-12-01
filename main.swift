@@ -114,6 +114,8 @@ var scrolledSwitcher = false
 // With the system four-finger swipe off, four fingers also scroll the page; scrollFilter drops that.
 var fourFingerTouch = false
 var dropMomentum = false
+// A click dropped during a four-finger touch; its release is dropped too, even after the fingers lift.
+var droppedClick = false
 // Trackpad size in mm, keyed by device address.
 var deviceSizesMM: [Int: (width: Float, height: Float)] = [:]
 
@@ -393,8 +395,8 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
     return 0
 }
 
-// Drops scroll events from four-finger touches, including the momentum after the fingers lift,
-// and keeps Cmd on keys pressed while the switcher is open.
+// Drops scroll events and clicks from four-finger touches, including the scroll momentum after
+// the fingers lift, and keeps Cmd on keys pressed while the switcher is open.
 var scrollTap: CFMachPort?
 let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -411,6 +413,24 @@ let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
     }
     lock.lock()
     defer { lock.unlock() }
+    switch type {
+    case .leftMouseDown, .rightMouseDown:
+        // A click would pick an app or close the switcher before the fingers lift.
+        if fourFingerTouch {
+            droppedClick = true
+            note("ignored click during four-finger touch")
+            return nil
+        }
+        return Unmanaged.passUnretained(event)
+    case .leftMouseUp, .rightMouseUp, .leftMouseDragged, .rightMouseDragged:
+        if droppedClick {
+            if type == .leftMouseUp || type == .rightMouseUp { droppedClick = false }
+            return nil
+        }
+        return Unmanaged.passUnretained(event)
+    default:
+        break
+    }
     // A new scroll gesture (phase 1 = began) ends the momentum from the last four-finger touch.
     if event.getIntegerValueField(.scrollWheelEventScrollPhase) == 1 { dropMomentum = false }
     let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0
@@ -419,8 +439,9 @@ let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
 }
 
 func startScrollFilter() {
-    let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue | 1 << CGEventType.keyDown.rawValue
-                           | 1 << CGEventType.keyUp.rawValue)
+    let types: [CGEventType] = [.scrollWheel, .keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                                .rightMouseDown, .rightMouseUp, .rightMouseDragged]
+    let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
     guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                       eventsOfInterest: mask, callback: scrollFilter, userInfo: nil) else {
         note("could not filter scroll events (Accessibility permission?)")
