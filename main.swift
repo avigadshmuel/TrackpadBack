@@ -114,6 +114,8 @@ var scrolledSwitcher = false
 // With the system four-finger swipe off, four fingers also scroll the page; scrollFilter drops that.
 var fourFingerTouch = false
 var dropMomentum = false
+// switcherOpen, for the event filter's thread.
+var switcherOpenForFilter = false
 // A click dropped during a four-finger touch; its release is dropped too, even after the fingers lift.
 var droppedClick = false
 // Trackpad size in mm, keyed by device address.
@@ -184,6 +186,7 @@ func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool =
 func switcherStep(backwards: Bool) {
     if !switcherOpen { postKey(0x37, down: true, flags: .maskCommand, modifier: true) }
     switcherOpen = true
+    lock.lock(); switcherOpenForFilter = true; lock.unlock()
     switcherRelease?.cancel()
     switcherRelease = nil
     let flags: CGEventFlags = backwards ? [.maskCommand, .maskShift] : .maskCommand
@@ -209,6 +212,7 @@ func switcherScroll(_ steps: Int) {
 func finishSwitcher() {
     guard switcherOpen else { return }
     switcherOpen = false
+    lock.lock(); switcherOpenForFilter = false; lock.unlock()
     switcherRelease?.cancel()
     switcherRelease = nil
     postKey(0x37, down: false, flags: [], modifier: true)
@@ -397,28 +401,29 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
 
 // Drops scroll events and clicks from four-finger touches, including the scroll momentum after
 // the fingers lift, and keeps Cmd on keys pressed while the switcher is open.
+// It runs on its own thread, so a busy main thread can't stall input.
 var scrollTap: CFMachPort?
 let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let scrollTap { CGEvent.tapEnable(tap: scrollTap, enable: true) }
         return Unmanaged.passUnretained(event)
     }
-    if type == .keyDown || type == .keyUp {
-        // Keys pressed while our switcher is open (Q, H) must carry Cmd, or the switcher closes.
-        if switcherOpen && !event.flags.contains(.maskCommand) {
-            note("added Cmd to key \(event.getIntegerValueField(.keyboardEventKeycode)) \(type == .keyDown ? "down" : "up")")
-            event.flags.insert(.maskCommand)
-        }
-        return Unmanaged.passUnretained(event)
-    }
     lock.lock()
     defer { lock.unlock() }
     switch type {
+    case .keyDown, .keyUp:
+        // Keys pressed while our switcher is open (Q, H) must carry Cmd, or the switcher closes.
+        if switcherOpenForFilter && !event.flags.contains(.maskCommand) {
+            let key = event.getIntegerValueField(.keyboardEventKeycode), dir = type == .keyDown ? "down" : "up"
+            DispatchQueue.main.async { note("added Cmd to key \(key) \(dir)") }
+            event.flags.insert(.maskCommand)
+        }
+        return Unmanaged.passUnretained(event)
     case .leftMouseDown, .rightMouseDown:
         // A click would pick an app or close the switcher before the fingers lift.
         if fourFingerTouch {
             droppedClick = true
-            note("ignored click during four-finger touch")
+            DispatchQueue.main.async { note("ignored click during four-finger touch") }
             return nil
         }
         return Unmanaged.passUnretained(event)
@@ -448,8 +453,13 @@ func startScrollFilter() {
         return
     }
     scrollTap = tap
-    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-    CGEvent.tapEnable(tap: tap, enable: true)
+    let thread = Thread {
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        CFRunLoopRun()
+    }
+    thread.name = "event filter"
+    thread.start()
 }
 
 func deviceList(_ array: CFArray) -> [MTDeviceRef] {
