@@ -1,6 +1,7 @@
 // TrackpadBack: two- and three-finger taps send shortcuts.
 // A double tap, or a tap with Shift held, sends the second shortcut.
 // Four-finger taps, or a four-finger vertical scroll, step through the Cmd+Tab app switcher.
+// A three-finger sideways swipe switches windows of the front app (Cmd+`).
 import Cocoa
 import ApplicationServices
 import IOKit
@@ -44,6 +45,13 @@ struct Shortcut {
 // Send Back/Forward as mouse buttons 4/5 instead of Cmd+[ / Cmd+].
 // Switch back without a rebuild: defaults write local.trackpadback useMouseButtons -bool false
 let useMouseButtons = UserDefaults.standard.object(forKey: "useMouseButtons") as? Bool ?? true
+
+// A three-finger sideways swipe this long, in mm, switches windows once per swipe.
+// Change it without a rebuild: defaults write local.trackpadback windowSwipeMM -float 20
+let windowSwipeFingers = 3
+let windowSwipeMM = Float(UserDefaults.standard.object(forKey: "windowSwipeMM") as? Double ?? 15)
+let nextWindow = Shortcut(name: "Next window", key: 0x32, flags: .maskCommand)                   // Cmd+`
+let previousWindow = Shortcut(name: "Previous window", key: 0x32, flags: [.maskCommand, .maskShift]) // Cmd+Shift+`
 
 let tapActions: [Int: (single: Shortcut, double: Shortcut)] = [
     2: (Shortcut(name: "Back", key: 0x21, flags: .maskCommand, mouseButton: 3),      // Cmd+[
@@ -118,6 +126,9 @@ var dropMomentum = false
 var switcherOpenForFilter = false
 // A click dropped during a four-finger touch; its release is dropped too, even after the fingers lift.
 var droppedClick = false
+// Three-finger sideways swipe: where the fingers started, in mm, and whether it fired already.
+var windowSwipeBase: (x: Float, y: Float)?
+var windowSwiped = false
 // Trackpad size in mm, keyed by device address.
 var deviceSizesMM: [Int: (width: Float, height: Float)] = [:]
 
@@ -366,6 +377,25 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
         } else {
             scrollBase = nil
         }
+        if n == windowSwipeFingers, !windowSwiped, let device, let size = deviceSizesMM[Int(bitPattern: device)] {
+            var x: Float = 0, y: Float = 0
+            for i in 0..<n {
+                x += touches[i].normalized.position.x * size.width / Float(n)
+                y += touches[i].normalized.position.y * size.height / Float(n)
+            }
+            if let base = windowSwipeBase {
+                let dx = x - base.x, dy = y - base.y
+                // Clearly sideways, so a Mission Control swipe up or down doesn't fire it.
+                if abs(dx) >= windowSwipeMM && abs(dx) > 2 * abs(dy) {
+                    windowSwiped = true
+                    DispatchQueue.main.async { send(dx < 0 ? nextWindow : previousWindow) }
+                }
+            } else {
+                windowSwipeBase = (x, y)
+            }
+        } else if n != windowSwipeFingers {
+            windowSwipeBase = nil
+        }
     } else if maxFingers > 0 {
         var isTap = (tapActions[maxFingers] != nil || maxFingers == switcherFingers) && !moved
             && timestamp - touchStart < (maxFingers == 2 ? maxTwoFingerTapSeconds : maxTapSeconds)
@@ -392,6 +422,8 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
         maxSpreadMM = 0
         scrollBase = nil
         scrolledSwitcher = false
+        windowSwipeBase = nil
+        windowSwiped = false
         if fourFingerTouch { dropMomentum = true }
         fourFingerTouch = false
         startPositions.removeAll()
@@ -508,6 +540,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Double tap or Shift+tap = Forward / Reopen", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(withTitle: "Four-finger taps = Cmd+Tab, once per tap", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(withTitle: "Four-finger vertical scroll = pick an app in Cmd+Tab", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Three-finger sideways swipe = next window (Cmd+`)", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
