@@ -65,6 +65,7 @@ defaults write local.trackpadback doubleTapSeconds -float 0.1
 - It reads raw touches through `MultitouchSupport.framework`, the private framework macOS uses for trackpads.
 - A tap counts only if the fingers barely move and lift quickly. Two-finger taps must be quicker still, and they're ignored right after a scroll or when the fingers are too far apart or too close.
 - A touch that includes a physical click, such as a two-finger right-click, is ignored.
+- With the system's three- and four-finger swipes off, macOS would scroll the page and move the pointer with those fingers. An event filter drops the scrolling and clicks, and holds the pointer still.
 - When a trackpad connects or reconnects (Bluetooth, or a charging cable), the app picks it up.
 
 Every action goes to `~/Library/Logs/TrackpadBack.log`.

@@ -122,6 +122,9 @@ var scrolledSwitcher = false
 // With the system four-finger swipe off, four fingers also scroll the page; scrollFilter drops that.
 var fourFingerTouch = false
 var dropMomentum = false
+// macOS moves the pointer with three or more fingers once their system swipes are off; pin it there.
+var pinPointer = false
+var pinLocation = CGPoint.zero
 // switcherOpen, for the event filter's thread.
 var switcherOpenForFilter = false
 // A click dropped during a four-finger touch; its release is dropped too, even after the fingers lift.
@@ -342,6 +345,11 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
         }
         maxFingers = max(maxFingers, n)
         if maxFingers >= switcherFingers { fourFingerTouch = true }
+        if n >= 3 && !pinPointer {
+            // Pin it where it is now: moving it back to where the touch began looks like a jump.
+            pinPointer = true
+            pinLocation = CGEvent(source: nil)?.location ?? .zero
+        }
         let touches = data.bindMemory(to: MTTouch.self, capacity: n)
         for i in 0..<n {
             let pos = touches[i].normalized.position
@@ -425,6 +433,7 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
         windowSwipeBase = nil
         windowSwiped = false
         if fourFingerTouch { dropMomentum = true }
+        pinPointer = false
         fourFingerTouch = false
         startPositions.removeAll()
     }
@@ -432,7 +441,8 @@ let onFrame: MTFrameCallback = { device, data, count, timestamp, _ in
 }
 
 // Drops scroll events and clicks from four-finger touches, including the scroll momentum after
-// the fingers lift, and keeps Cmd on keys pressed while the switcher is open.
+// the fingers lift, pins the pointer during touches of three or more fingers, and keeps Cmd on
+// keys pressed while the switcher is open.
 // It runs on its own thread, so a busy main thread can't stall input.
 var scrollTap: CFMachPort?
 let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
@@ -449,6 +459,16 @@ let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
             let key = event.getIntegerValueField(.keyboardEventKeycode), dir = type == .keyDown ? "down" : "up"
             DispatchQueue.main.async { note("added Cmd to key \(key) \(dir)") }
             event.flags.insert(.maskCommand)
+        }
+        return Unmanaged.passUnretained(event)
+    case .mouseMoved:
+        if pinPointer {
+            // Dropping the event doesn't stop the pointer, and CGAssociateMouseAndMouseCursorPosition
+            // works only for the front app, so move it back.
+            if hypot(event.location.x - pinLocation.x, event.location.y - pinLocation.y) > 0.5 {
+                CGWarpMouseCursorPosition(pinLocation)
+            }
+            return nil
         }
         return Unmanaged.passUnretained(event)
     case .leftMouseDown, .rightMouseDown:
@@ -476,7 +496,7 @@ let scrollFilter: CGEventTapCallBack = { _, type, event, _ in
 }
 
 func startScrollFilter() {
-    let types: [CGEventType] = [.scrollWheel, .keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+    let types: [CGEventType] = [.scrollWheel, .keyDown, .keyUp, .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
                                 .rightMouseDown, .rightMouseUp, .rightMouseDragged]
     let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
     guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
