@@ -291,10 +291,12 @@ func shiftIsDown() -> Bool {
 var clickedDuringTouch = false
 var lastScrollTime = 0.0
 var touchSoonAfterScroll = false
+var secondsSinceScroll = 0.0
 
 func onTouchBegan() {
     clickedDuringTouch = false
-    touchSoonAfterScroll = ProcessInfo.processInfo.systemUptime - lastScrollTime < ignoreTwoFingerTapsAfterScrollSeconds
+    secondsSinceScroll = ProcessInfo.processInfo.systemUptime - lastScrollTime
+    touchSoonAfterScroll = secondsSinceScroll < ignoreTwoFingerTapsAfterScrollSeconds
     if let pending = pendingTap {
         pending.work.cancel()
         pendingTap = nil
@@ -309,6 +311,11 @@ func onTouchEnded(tapFingers: Int?) {
         if let held { send(tapActions[held]!.single) }
         switcherTap()
         return
+    }
+    if let fingers = tapFingers, clickedDuringTouch {
+        note("ignored \(fingers)-finger tap: it clicked")
+    } else if tapFingers == 2 && touchSoonAfterScroll {
+        note(String(format: "ignored two-finger tap: %.2f s after a scroll", secondsSinceScroll))
     }
     guard let fingers = tapFingers, !clickedDuringTouch, !(fingers == 2 && touchSoonAfterScroll),
           let action = tapActions[fingers] else {
@@ -577,8 +584,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             clickedDuringTouch = true
         }
         // Zero-delta scroll events come from fingers merely landing, so skip them.
+        // Skip momentum too: it keeps going after the fingers lift, and a tap then is a real tap.
         NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { event in
-            if event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
+            if event.momentumPhase.isEmpty && (event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0) {
                 lastScrollTime = ProcessInfo.processInfo.systemUptime
             }
         }
